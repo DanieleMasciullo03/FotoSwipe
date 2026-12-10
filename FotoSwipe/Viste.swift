@@ -1,6 +1,13 @@
 import Photos
 import SwiftUI
 
+enum Azione { case elimina, tieni, eliminaSu }
+
+enum Pannello: String, Identifiable {
+    case riepilogo, analisi, griglia
+    var id: String { rawValue }
+}
+
 // MARK: - Radice
 
 struct RootView: View {
@@ -65,30 +72,42 @@ struct AccessoNegato: View {
 
 struct SchermataPrincipale: View {
     @EnvironmentObject var lib: Libreria
+    @StateObject private var analisi = Analisi()
     @State private var offset: CGSize = .zero
     @State private var inUscita = false
-    @State private var mostraRiepilogo = false
+    @State private var pannello: Pannello?
 
     var body: some View {
         VStack(spacing: 0) {
             barra
-            Group {
+            ZStack {
                 if let asset = lib.coda.first {
                     SchedaView(asset: asset, offset: $offset, alFinire: { scorri($0) })
                         .id(asset.localIdentifier)
                         .padding(.horizontal, 16)
+                } else if lib.staCalcolando {
+                    VStack(spacing: 12) {
+                        ProgressView()
+                        Text("Calcolo le dimensioni…").foregroundStyle(.secondary)
+                    }
                 } else {
-                    Finito(mostraRiepilogo: $mostraRiepilogo)
+                    Finito(pannello: $pannello)
                 }
             }
             .frame(maxHeight: .infinity)
             comandi
         }
-        .sheet(isPresented: $mostraRiepilogo) { RiepilogoView() }
+        .sheet(item: $pannello) { p in
+            switch p {
+            case .riepilogo: RiepilogoView()
+            case .analisi: AnalisiView(analisi: analisi)
+            case .griglia: GrigliaView()
+            }
+        }
     }
 
     private var barra: some View {
-        HStack {
+        HStack(spacing: 16) {
             Menu {
                 Picker("Mostra", selection: $lib.filtro) {
                     ForEach(Filtro.allCases) { Text($0.rawValue).tag($0) }
@@ -99,14 +118,21 @@ struct SchermataPrincipale: View {
                 Button("Rimetti in gioco le foto tenute") { lib.azzeraTenute() }
             } label: {
                 Label(lib.filtro.rawValue, systemImage: "line.3.horizontal.decrease.circle")
+                    .font(.subheadline)
             }
             Spacer()
-            Text("\(lib.coda.count) da guardare")
+            Text("\(lib.coda.count)")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
-            Spacer()
-            Button { mostraRiepilogo = true } label: {
-                Label("\(lib.daEliminare.count)", systemImage: "trash")
+            Button { pannello = .griglia } label: {
+                Image(systemName: "square.grid.3x3")
+            }
+            Button { pannello = .analisi } label: {
+                Image(systemName: "sparkles").foregroundStyle(.cyan)
+            }
+            Button { pannello = .riepilogo } label: {
+                Label(etichettaCestino, systemImage: "trash")
+                    .font(.subheadline)
                     .foregroundStyle(lib.daEliminare.isEmpty ? Color.gray : Color.red)
             }
         }
@@ -114,12 +140,18 @@ struct SchermataPrincipale: View {
         .padding(.vertical, 12)
     }
 
+    private var etichettaCestino: String {
+        lib.daEliminare.isEmpty
+            ? "0"
+            : "\(lib.daEliminare.count) · \(Cache.testo(lib.liberabile))"
+    }
+
     private var comandi: some View {
         HStack(spacing: 28) {
-            bottone("xmark", .red, 64) { scorri(-1) }
+            bottone("xmark", .red, 64) { scorri(.elimina) }
             bottone("arrow.uturn.backward", .gray, 48) { lib.annulla() }
                 .disabled(!lib.puoAnnullare)
-            bottone("checkmark", .green, 64) { scorri(1) }
+            bottone("checkmark", .green, 64) { scorri(.tieni) }
         }
         .padding(.vertical, 16)
     }
@@ -135,16 +167,19 @@ struct SchermataPrincipale: View {
         }
     }
 
-    /// -1 = elimina (sinistra), +1 = tieni (destra)
-    private func scorri(_ direzione: CGFloat) {
+    private func scorri(_ azione: Azione) {
         guard !inUscita, lib.coda.first != nil else { return }
         inUscita = true
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        withAnimation(.easeIn(duration: 0.2)) {
-            offset = CGSize(width: direzione * 600, height: offset.height)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        let fuori: CGSize
+        switch azione {
+        case .elimina: fuori = CGSize(width: -600, height: offset.height)
+        case .tieni: fuori = CGSize(width: 600, height: offset.height)
+        case .eliminaSu: fuori = CGSize(width: offset.width, height: -1000)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-            if direzione < 0 { lib.elimina() } else { lib.tieni() }
+        withAnimation(.easeIn(duration: 0.15)) { offset = fuori }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            if azione == .tieni { lib.tieni() } else { lib.elimina() }
             var t = Transaction()
             t.disablesAnimations = true
             withTransaction(t) { offset = .zero }
@@ -155,7 +190,7 @@ struct SchermataPrincipale: View {
 
 struct Finito: View {
     @EnvironmentObject var lib: Libreria
-    @Binding var mostraRiepilogo: Bool
+    @Binding var pannello: Pannello?
 
     var body: some View {
         VStack(spacing: 14) {
@@ -167,7 +202,7 @@ struct Finito: View {
                 Text("Nessuna foto da eliminare.").foregroundStyle(.secondary)
             } else {
                 Button("Rivedi le \(lib.daEliminare.count) foto da eliminare") {
-                    mostraRiepilogo = true
+                    pannello = .riepilogo
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
@@ -181,23 +216,36 @@ struct Finito: View {
 struct SchedaView: View {
     let asset: PHAsset
     @Binding var offset: CGSize
-    let alFinire: (CGFloat) -> Void
+    let alFinire: (Azione) -> Void
+    @State private var peso: Int64 = 0
 
-    private var intensita: Double { min(1, abs(Double(offset.width)) / 120) }
+    private var intensita: Double {
+        let lato = abs(Double(offset.width)) / 120
+        let su = Double(-offset.height) / 140
+        return min(1, max(lato, su, 0))
+    }
+
+    private var coloreBordo: Color {
+        if offset.width > 0 && abs(offset.width) > abs(offset.height) { return .green }
+        return .red
+    }
 
     var body: some View {
-        FotoView(asset: asset, fill: false, dimensione: CGSize(width: 1200, height: 1600))
+        FotoView(asset: asset, fill: false, dimensione: Cache.dimCard,
+                 opzioni: Cache.opzioniCard)
             .clipShape(RoundedRectangle(cornerRadius: 24))
             .overlay(
                 RoundedRectangle(cornerRadius: 24)
-                    .stroke(offset.width > 0 ? Color.green : Color.red, lineWidth: 5)
+                    .stroke(coloreBordo, lineWidth: 5)
                     .opacity(intensita)
             )
             .overlay(alignment: .top) {
                 HStack {
                     if offset.width > 20 { Etichetta(testo: "TIENI", colore: .green) }
                     Spacer()
-                    if offset.width < -20 { Etichetta(testo: "ELIMINA", colore: .red) }
+                    if offset.width < -20 || offset.height < -40 {
+                        Etichetta(testo: "ELIMINA", colore: .red)
+                    }
                 }
                 .padding(20)
                 .opacity(intensita)
@@ -210,19 +258,24 @@ struct SchedaView: View {
                     .background(.black.opacity(0.55), in: Capsule())
                     .padding(14)
             }
-            .offset(x: offset.width, y: offset.height * 0.3)
+            .offset(x: offset.width, y: offset.height)
             .rotationEffect(.degrees(Double(offset.width) / 25))
             .gesture(
                 DragGesture()
                     .onChanged { offset = $0.translation }
                     .onEnded { valore in
-                        if abs(valore.translation.width) > 110 {
-                            alFinire(valore.translation.width < 0 ? -1 : 1)
+                        let dx = valore.translation.width
+                        let dy = valore.translation.height
+                        if dy < -140 && abs(dx) < 100 {
+                            alFinire(.eliminaSu)
+                        } else if abs(dx) > 110 {
+                            alFinire(dx < 0 ? .elimina : .tieni)
                         } else {
-                            withAnimation(.spring()) { offset = .zero }
+                            withAnimation(.spring(response: 0.25)) { offset = .zero }
                         }
                     }
             )
+            .task { peso = Cache.peso(asset) }
     }
 
     private var descrizione: String {
@@ -232,6 +285,7 @@ struct SchedaView: View {
         } else if asset.mediaSubtypes.contains(.photoScreenshot) {
             testo += " · screenshot"
         }
+        if peso > 0 { testo += " · \(Cache.testo(peso))" }
         return testo
     }
 }
@@ -256,8 +310,20 @@ struct Etichetta: View {
 struct FotoView: View {
     let asset: PHAsset
     var fill = false
-    var dimensione = CGSize(width: 600, height: 800)
+    var dimensione = CGSize(width: 300, height: 300)
+    var opzioni = Cache.opzioniMiniatura
     @State private var immagine: UIImage?
+
+    init(asset: PHAsset, fill: Bool = false,
+         dimensione: CGSize = CGSize(width: 300, height: 300),
+         opzioni: PHImageRequestOptions = Cache.opzioniMiniatura) {
+        self.asset = asset
+        self.fill = fill
+        self.dimensione = dimensione
+        self.opzioni = opzioni
+        // Se la foto è già stata preparata, compare subito, senza attesa.
+        _immagine = State(initialValue: Cache.immagini.object(forKey: asset.localIdentifier as NSString))
+    }
 
     var body: some View {
         ZStack {
@@ -279,93 +345,19 @@ struct FotoView: View {
         }
         .clipped()
         .task(id: asset.localIdentifier) {
-            immagine = nil
-            carica()
+            if immagine == nil { carica() }
         }
     }
 
     private func carica() {
-        let opzioni = PHImageRequestOptions()
-        opzioni.deliveryMode = .opportunistic
-        opzioni.resizeMode = .fast
-        opzioni.isNetworkAccessAllowed = true     // foto su iCloud
         PHImageManager.default().requestImage(
             for: asset,
             targetSize: dimensione,
             contentMode: fill ? .aspectFill : .aspectFit,
             options: opzioni
         ) { img, _ in
-            if let img {
+            if let img = img {
                 DispatchQueue.main.async { immagine = img }
-            }
-        }
-    }
-}
-
-// MARK: - Riepilogo ed eliminazione
-
-struct RiepilogoView: View {
-    @EnvironmentObject var lib: Libreria
-    @Environment(\.dismiss) private var dismiss
-    private let colonne = [GridItem(.adaptive(minimum: 100), spacing: 6)]
-
-    var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                if lib.daEliminare.isEmpty {
-                    Spacer()
-                    Text("Nessuna foto selezionata").foregroundStyle(.secondary)
-                    Spacer()
-                } else {
-                    ScrollView {
-                        LazyVGrid(columns: colonne, spacing: 6) {
-                            ForEach(lib.daEliminare, id: \.localIdentifier) { asset in
-                                Color.clear
-                                    .aspectRatio(1, contentMode: .fit)
-                                    .overlay {
-                                        FotoView(asset: asset, fill: true,
-                                                 dimensione: CGSize(width: 300, height: 300))
-                                    }
-                                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                                    .onTapGesture { lib.ripristina(asset) }
-                            }
-                        }
-                        .padding(8)
-                    }
-                    Text("Tocca una foto per toglierla dalla lista. Le foto eliminate restano 30 giorni in «Eliminati di recente».")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 20)
-                        .padding(.top, 8)
-                    Button {
-                        lib.eliminaDefinitivamente { ok in
-                            if ok { dismiss() }
-                        }
-                    } label: {
-                        Text("Elimina \(lib.daEliminare.count) foto")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
-                    .controlSize(.large)
-                    .padding(20)
-                }
-            }
-            .navigationTitle("Da eliminare")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("Chiudi") { dismiss() }
-                }
-            }
-            .alert("Errore", isPresented: Binding(
-                get: { lib.errore != nil },
-                set: { if !$0 { lib.errore = nil } })
-            ) {
-                Button("OK", role: .cancel) {}
-            } message: {
-                Text(lib.errore ?? "")
             }
         }
     }

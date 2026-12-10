@@ -11,6 +11,7 @@ enum Filtro: String, CaseIterable, Identifiable {
 enum Ordine: String, CaseIterable, Identifiable {
     case recenti = "Più recenti"
     case vecchie = "Più vecchie"
+    case pesanti = "Più pesanti"
     var id: String { rawValue }
 }
 
@@ -18,14 +19,18 @@ enum Ordine: String, CaseIterable, Identifiable {
 @MainActor
 final class Libreria: ObservableObject {
     @Published var stato: PHAuthorizationStatus = .notDetermined
-    @Published var coda: [PHAsset] = []            // ancora da guardare
-    @Published var daEliminare: [PHAsset] = []     // scorse a sinistra
+    @Published var coda: [PHAsset] = [] { didSet { precarica() } }   // ancora da guardare
+    @Published var daEliminare: [PHAsset] = []                      // da eliminare
     @Published private(set) var storico: [(asset: PHAsset, eliminata: Bool)] = []
+    @Published var staCalcolando = false
     @Published var errore: String?
     @Published var filtro: Filtro = .tutte { didSet { ricarica() } }
     @Published var ordine: Ordine = .recenti { didSet { ricarica() } }
 
     private var tenute: Set<String>
+    private var pesi: [String: Int64] = [:]
+    private var inRichiesta: Set<String> = []
+    private var caricamento: Task<Void, Never>?
     private let chiaveTenute = "fotoTenute"
 
     init() {
@@ -35,6 +40,11 @@ final class Libreria: ObservableObject {
     }
 
     var puoAnnullare: Bool { !storico.isEmpty }
+
+    /// Spazio che si libererebbe eliminando le foto scelte.
+    var liberabile: Int64 {
+        daEliminare.reduce(0) { $0 + (pesi[$1.localIdentifier] ?? 0) }
+    }
 
     func chiediAccesso() {
         PHPhotoLibrary.requestAuthorization(for: .readWrite) { nuovo in
@@ -47,6 +57,7 @@ final class Libreria: ObservableObject {
 
     func ricarica() {
         guard stato == .authorized || stato == .limited else { return }
+        caricamento?.cancel()
         let opzioni = PHFetchOptions()
         opzioni.sortDescriptors = [
             NSSortDescriptor(key: "creationDate", ascending: ordine == .vecchie)
@@ -72,8 +83,31 @@ final class Libreria: ObservableObject {
                 elenco.append(asset)
             }
         }
-        coda = elenco
         storico = []
+        if ordine == .pesanti {
+            coda = []
+            staCalcolando = true
+            let assets = elenco
+            let noti = pesi
+            caricamento = Task { [weak self] in
+                let nuovi = await Task.detached(priority: .userInitiated) { () -> [String: Int64] in
+                    var d: [String: Int64] = [:]
+                    for a in assets where noti[a.localIdentifier] == nil {
+                        d[a.localIdentifier] = Cache.peso(a)
+                    }
+                    return d
+                }.value
+                guard let self = self, !Task.isCancelled else { return }
+                self.pesi.merge(nuovi) { _, nuovo in nuovo }
+                self.coda = assets.sorted {
+                    (self.pesi[$0.localIdentifier] ?? 0) > (self.pesi[$1.localIdentifier] ?? 0)
+                }
+                self.staCalcolando = false
+            }
+        } else {
+            staCalcolando = false
+            coda = elenco
+        }
     }
 
     func tieni() {
@@ -87,8 +121,22 @@ final class Libreria: ObservableObject {
     func elimina() {
         guard let asset = coda.first else { return }
         coda.removeFirst()
+        if pesi[asset.localIdentifier] == nil { pesi[asset.localIdentifier] = Cache.peso(asset) }
         daEliminare.append(asset)
         storico.append((asset, true))
+    }
+
+    /// Segna in blocco più foto (griglia, analisi intelligente).
+    func marca(_ assets: [PHAsset]) {
+        let ids = Set(assets.map { $0.localIdentifier })
+        var gia = Set(daEliminare.map { $0.localIdentifier })
+        for a in assets where !gia.contains(a.localIdentifier) {
+            gia.insert(a.localIdentifier)
+            if pesi[a.localIdentifier] == nil { pesi[a.localIdentifier] = Cache.peso(a) }
+            daEliminare.append(a)
+        }
+        coda.removeAll { ids.contains($0.localIdentifier) }
+        storico = []
     }
 
     func annulla() {
@@ -128,6 +176,29 @@ final class Libreria: ObservableObject {
                     self.errore = e.localizedDescription
                 }
                 completamento(ok)
+            }
+        }
+    }
+
+    /// Prepara in anticipo le prossime foto, così lo scorrimento è immediato.
+    private func precarica() {
+        for asset in coda.prefix(5) {
+            let id = asset.localIdentifier
+            if Cache.immagini.object(forKey: id as NSString) != nil || inRichiesta.contains(id) {
+                continue
+            }
+            inRichiesta.insert(id)
+            PHImageManager.default().requestImage(
+                for: asset,
+                targetSize: Cache.dimCard,
+                contentMode: .aspectFit,
+                options: Cache.opzioniPrecarica
+            ) { img, info in
+                let degradata = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+                if let img = img, !degradata {
+                    Cache.immagini.setObject(img, forKey: id as NSString)
+                }
+                Task { @MainActor in self.inRichiesta.remove(id) }
             }
         }
     }
