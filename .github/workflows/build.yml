@@ -1,0 +1,29 @@
+name: Build IPA
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Installa XcodeGen
+        run: brew install xcodegen
+      - name: Genera il progetto Xcode
+        run: xcodegen generate
+      - name: Compila (senza firma)
+        run: |
+          xcodebuild -project FotoSwipe.xcodeproj -scheme FotoSwipe \
+            -configuration Release -sdk iphoneos -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+      - name: Crea il file IPA
+        run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/FotoSwipe.app Payload/
+          zip -qr FotoSwipe.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FotoSwipe-ipa
+          path: FotoSwipe.ipa
